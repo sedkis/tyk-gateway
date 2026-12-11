@@ -7,6 +7,19 @@ import (
 	"github.com/mavricknz/ldap"
 )
 
+// ldapFilterEscaper escapes LDAP filter special characters as defined in RFC 4515.
+var ldapFilterEscaper = strings.NewReplacer(
+	`\`, `\5c`,
+	"*", `\2a`,
+	"(", `\28`,
+	")", `\29`,
+	"\x00", `\00`,
+)
+
+type ldapSearcher interface {
+	Search(searchRequest *ldap.SearchRequest) (*ldap.SearchResult, error)
+}
+
 // LDAPStorageHandler implements storage.Handler, this is a read-only implementation to access keys from an LDAP service
 type LDAPStorageHandler struct {
 	LDAPServer           string
@@ -15,7 +28,7 @@ type LDAPStorageHandler struct {
 	Attributes           []string
 	SessionAttributeName string
 	SearchString         string
-	store                *ldap.LDAPConnection
+	store                ldapSearcher
 }
 
 func (l *LDAPStorageHandler) LoadConfFromMeta(meta map[string]interface{}) {
@@ -50,12 +63,12 @@ func (l *LDAPStorageHandler) Connect() bool {
 func (l *LDAPStorageHandler) GetKey(filter string) (string, error) {
 	log.Debug("Searching for filter: ", filter)
 
-	useFilter := strings.Replace(l.SearchString, "TYKKEYID", filter, 1)
+	useFilter := strings.Replace(l.SearchString, "TYKKEYID", ldapFilterEscaper.Replace(filter), 1)
 	log.Warning("Search filter is: ", useFilter)
 
 	search_request := ldap.NewSearchRequest(
 		l.BaseDN,
-		ldap.ScopeWholeSubtree, ldap.DerefAlways, 0, 0, false,
+		ldap.ScopeWholeSubtree, ldap.DerefAlways, 1, 0, false,
 		useFilter,
 		l.Attributes,
 		nil)
@@ -68,6 +81,11 @@ func (l *LDAPStorageHandler) GetKey(filter string) (string, error) {
 
 	if len(sr.Entries) == 0 {
 		return "", nil
+	}
+
+	if len(sr.Entries) > 1 {
+		log.Error("LDAP: Key search returned more than one entry. Failing")
+		return "", errors.New("LDAP key search matched more than one entry")
 	}
 
 	log.Debug("Found Key: ", sr.Entries[0])
