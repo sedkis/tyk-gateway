@@ -3,8 +3,8 @@
 package oauth2tokenexchange
 
 import (
-	"crypto/sha256"
-	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/internal/mcp"
+	"github.com/TykTechnologies/tyk/internal/model"
 	"github.com/TykTechnologies/tyk/internal/oauth2common"
 )
 
@@ -80,29 +81,59 @@ func TestFindActivePrimitive_UnknownType_FallbackSearchesAll(t *testing.T) {
 	require.NotNil(t, got, "unknown type falls back to searching all maps")
 }
 
-func TestSubjectIDFromState_UsesSubClaimWhenPresent(t *testing.T) {
-	st := &oauth2common.State{
-		Claims:   jwt.MapClaims{oas.OAuth2ClaimSub: "user-123"},
-		RawToken: "raw-token-value",
+// TestFetchExchangedToken_CacheKeyedOnRawToken pins that the exchange cache
+// is keyed on the exact inbound token, not on its unverified claims: a forged
+// token naming another user's iss/sub must miss the cache and reach the IdP.
+func TestFetchExchangedToken_CacheKeyedOnRawToken(t *testing.T) {
+	const genuine = "genuine-alice-token"
+	var calls []string
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		assertion := r.PostForm.Get("assertion")
+		calls = append(calls, assertion)
+		w.Header().Set("Content-Type", "application/json")
+		if assertion != genuine {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"bad signature"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"access_token":"alice-exchanged","expires_in":300}`))
+	}))
+	t.Cleanup(idp.Close)
+
+	provider := &oas.OAuth2TokenExchangeProvider{
+		Name:          "corp-idp",
+		GrantType:     oas.OAuth2ProviderGrantJWTBearer,
+		TokenEndpoint: idp.URL + "/token",
+		ClientAuth:    &oas.OAuth2ClientAuth{Method: oas.OAuth2ClientAuthPost, ClientID: "cid", ClientSecret: "s"},
+		Cache:         &oas.OAuth2ExchangeCache{Enabled: true},
 	}
-	assert.Equal(t, "user-123", subjectIDFromState(st))
-}
+	target := &oauth2common.Target{Audience: "api://mail", Scopes: []string{"Mail.Read"}}
 
-func TestSubjectIDFromState_FallsBackToFullTokenHashWhenSubMissing(t *testing.T) {
-	st := &oauth2common.State{
-		Claims:   jwt.MapClaims{},
-		RawToken: "raw-token-value",
+	m := &Middleware{Base: newFakeBase(), Spec: model.MergedAPI{OAS: &oas.OAS{}}}
+	m.Cache = newSingleFlightCache(&fakeCache{items: map[string]string{}})
+
+	claims := jwt.MapClaims{oas.OAuth2ClaimIss: "https://login.acme.example", oas.OAuth2ClaimSub: "alice"}
+	fetch := func(raw string) (string, bool, error) {
+		st := &oauth2common.State{APIID: "mail-api", Claims: claims, RawToken: raw}
+		return m.fetchExchangedToken(httptest.NewRequest(http.MethodGet, "/", nil), st, provider, target)
 	}
 
-	got := subjectIDFromState(st)
+	tok, hit, err := fetch(genuine)
+	require.NoError(t, err)
+	assert.False(t, hit)
+	assert.Equal(t, "alice-exchanged", tok)
 
-	want := fmt.Sprintf("%x", sha256.Sum256([]byte(st.RawToken)))
-	assert.Equal(t, want, got, "fallback must be the full SHA-256 hex of the raw token")
-	assert.Len(t, got, 64, "a truncated hash weakens collision resistance")
-}
+	tok, hit, err = fetch(genuine)
+	require.NoError(t, err)
+	assert.True(t, hit, "the same inbound token must still be served from cache")
+	assert.Equal(t, "alice-exchanged", tok)
 
-func TestSubjectIDFromState_DifferentTokensProduceDifferentIDs(t *testing.T) {
-	a := subjectIDFromState(&oauth2common.State{Claims: jwt.MapClaims{}, RawToken: "token-a"})
-	b := subjectIDFromState(&oauth2common.State{Claims: jwt.MapClaims{}, RawToken: "token-b"})
-	assert.NotEqual(t, a, b)
+	tok, hit, err = fetch("forged-token-with-alice-claims")
+	require.Error(t, err, "a forged token must not receive the cached exchange")
+	assert.False(t, hit)
+	assert.Empty(t, tok)
+
+	assert.Equal(t, []string{genuine, "forged-token-with-alice-claims"}, calls,
+		"the forged token must be sent to the IdP rather than served from cache")
 }

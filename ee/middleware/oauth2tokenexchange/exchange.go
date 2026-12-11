@@ -66,16 +66,6 @@ func (m *Middleware) runExchange(r *http.Request, st *oauth2common.State) (oauth
 	return out, nil
 }
 
-// subjectIDFromState derives a subject identifier from the inbound token state.
-// Uses the "sub" claim when present; falls back to a SHA-256 hash of the raw token.
-func subjectIDFromState(st *oauth2common.State) string {
-	if sub := oauth2common.StringClaim(st.Claims, oas.OAuth2ClaimSub); sub != "" {
-		return sub
-	}
-	h := sha256.Sum256([]byte(st.RawToken))
-	return fmt.Sprintf("%x", h)
-}
-
 // inboundRemaining returns how long the inbound token has left, or 0 if unknown.
 func inboundRemaining(st *oauth2common.State) time.Duration {
 	expVal, ok := st.Claims[oas.OAuth2ClaimExp]
@@ -129,10 +119,13 @@ func (m *Middleware) fetchExchangedToken(r *http.Request, st *oauth2common.State
 		return token, false, err
 	}
 
-	subjectID := subjectIDFromState(st)
+	// Inbound claims are parsed without signature verification, so the cache
+	// is keyed on a hash of the exact inbound token rather than its "sub":
+	// only a token byte-identical to one the IdP already accepted can be
+	// served a cached exchange, and a forged token always reaches the IdP.
 	cacheKey := oauth2common.CacheKeyInput{
 		Issuer:         oauth2common.StringClaim(st.Claims, oas.OAuth2ClaimIss),
-		SubjectID:      subjectID,
+		SubjectID:      fmt.Sprintf("%x", sha256.Sum256([]byte(st.RawToken))),
 		APIID:          st.APIID,
 		Audience:       target.Audience,
 		Scopes:         target.Scopes,
